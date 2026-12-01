@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#24478f"/>
+      <stop offset="1" stop-color="#0b1430"/>
+    </linearGradient>
+    <linearGradient id="ball" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#fffdf5"/>
+      <stop offset="1" stop-color="#dfe7f5"/>
+    </linearGradient>
+    <linearGradient id="bolt" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffe066"/>
+      <stop offset="1" stop-color="#ff9a3d"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="14" fill="url(#bg)"/>
+  <circle cx="32" cy="33" r="20" fill="url(#ball)"/>
+  <path d="M32 13c-8 6-11 14-9 24 1 5 4 9 8 12" fill="none" stroke="#2f7bff" stroke-width="3.4" stroke-linecap="round"/>
+  <path d="M32 13c8 6 11 14 9 24-1 5-4 9-8 12" fill="none" stroke="#ffb02e" stroke-width="3.4" stroke-linecap="round"/>
+  <path d="M13.5 30c6 2 12 8 14 15" fill="none" stroke="#2f7bff" stroke-width="3" stroke-linecap="round"/>
+  <path d="M50.5 30c-6 2-12 8-14 15" fill="none" stroke="#ffb02e" stroke-width="3" stroke-linecap="round"/>
+  <path d="M36 20l-9 12h6l-3 12 11-15h-6z" fill="url(#bolt)" stroke="#0b1430" stroke-width="1.2" stroke-linejoin="round"/>
+</svg>

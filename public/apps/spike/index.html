@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="/shared/app.css">
+<script type="module" src="/shared/theme.js"></script>
+<link rel="stylesheet" href="style.css?v=4">
+<title>스파이크 아레나 · 온라인 배구</title>
+<script type="importmap">
+{ "imports": { "three": "/vendor/three/three.module.js" } }
+</script>
+</head>
+<body>
+<canvas id="scene" aria-label="3D 배구 코트"></canvas>
+
+<div id="hud" hidden>
+  <div class="scoreboard" aria-live="polite">
+    <div class="team cobalt">
+      <span class="team-name">코발트</span>
+      <strong id="score-a">0</strong>
+      <i class="serve-dot" id="serve-a" hidden title="서브권"></i>
+    </div>
+    <div class="score-center">
+      <span id="phase-text">대기 중</span>
+      <div class="touches" id="touches" title="남은 터치"><i></i><i></i><i></i></div>
+      <small>TO <b id="score-target">15점</b></small>
+    </div>
+    <div class="team amber">
+      <i class="serve-dot" id="serve-b" hidden title="서브권"></i>
+      <strong id="score-b">0</strong>
+      <span class="team-name">앰버</span>
+    </div>
+  </div>
+
+  <div class="hud-left">
+    <div class="role-row"><span class="role-chip" id="role-label">스파이커</span><span class="room">#<b id="room-label">COURT</b></span></div>
+    <div class="meter">
+      <span id="ability-label">0%</span>
+      <div class="bar"><i id="ability-fill" data-ready="0"></i></div>
+    </div>
+  </div>
+
+  <div class="hud-right">
+    <span id="net-ping">0ms</span>
+    <span id="net-fps">60fps</span>
+    <button id="btn-sound" class="hud-btn" data-on="1">소리 켜짐</button>
+    <button id="btn-exit" class="hud-btn">나가기</button>
+  </div>
+
+  <div class="vignette" id="vignette"></div>
+  <div class="match-point" id="match-point" hidden>MATCH POINT</div>
+  <div class="rally-ticker" id="rally-ticker" hidden>랠리 <b id="rally-sec">0.0</b>s</div>
+
+  <div class="serve-gauge" id="serve-gauge" hidden>
+    <span class="gauge-label">서브 파워</span>
+    <div class="gauge-track"><i id="serve-gauge-fill"></i><b id="serve-gauge-mark"></b></div>
+  </div>
+  <div class="hint" id="hint">공 쪽으로 이동해 클릭</div>
+  <div class="callout" id="callout"></div>
+  <div class="toast" id="toast"></div>
+</div>
+
+<div class="overlay" id="menu">
+  <div class="menu-panel">
+    <div class="eyebrow">ONLINE VOLLEYBALL · 3 TOUCHES</div>
+    <h1>SPIKE <span>ARENA</span></h1>
+    <p class="tagline">Volleyball Legends처럼: 클릭으로 범프, 점프 후 클릭으로 스파이크, Q로 세트와 블록.</p>
+
+    <div class="menu-grid">
+      <label class="field">닉네임
+        <input id="player-name" class="input" maxlength="14" placeholder="선수 이름" autocomplete="nickname">
+      </label>
+      <label class="field">방 코드
+        <input id="room-code" class="input" maxlength="8" value="COURT" autocomplete="off" spellcheck="false">
+      </label>
+    </div>
+
+    <div class="section-label">경기 모드 <span class="section-hint">AI가 빈 자리를 채웁니다</span></div>
+    <div class="mode-row">
+      <button class="mode-chip" data-mode="1" type="button">1 vs 1</button>
+      <button class="mode-chip selected" data-mode="2" type="button">2 vs 2</button>
+      <button class="mode-chip" data-mode="3" type="button">3 vs 3</button>
+      <button class="mode-chip" data-mode="4" type="button">4 vs 4</button>
+    </div>
+
+    <div class="section-label">스타일 선택 <span class="section-hint">능력 게이지가 차면 F로 발동</span></div>
+    <div class="role-cards">
+      <button class="role-card selected" data-role="spiker" type="button">
+        <span class="role-icon">⚡</span>
+        <strong>스파이커</strong>
+        <small>강한 스파이크 · 번개 스파이크</small>
+      </button>
+      <button class="role-card" data-role="setter" type="button">
+        <span class="role-icon">🎯</span>
+        <strong>세터</strong>
+        <small>정확한 세트 · 완벽한 세트</small>
+      </button>
+      <button class="role-card" data-role="blocker" type="button">
+        <span class="role-icon">🛡</span>
+        <strong>블로커</strong>
+        <small>높은 점프 · 철벽 블록</small>
+      </button>
+      <button class="role-card" data-role="libero" type="button">
+        <span class="role-icon">🌀</span>
+        <strong>리베로</strong>
+        <small>넓은 리시브 · 질풍 다이브</small>
+      </button>
+    </div>
+
+    <button class="btn primary join" id="join" type="button">코트 입장 <span>→</span></button>
+    <p class="menu-status" id="menu-status"></p>
+
+    <div class="help">
+      <div><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> 이동</div>
+      <div><kbd>Space</kbd> 점프</div>
+      <div><b>클릭</b> 범프 / 공중에서 스파이크</div>
+      <div><kbd>Q</kbd> 세트 / 공중에서 블록</div>
+      <div><kbd>Ctrl</kbd> 다이브</div>
+      <div><kbd>F</kbd> 스타일 능력</div>
+      <div>서브는 <b>클릭 → 파워 → 다시 클릭</b></div>
+      <div>한 팀 <b>3터치</b>, 연속 터치 금지</div>
+    </div>
+    <p class="invite">초대 링크 <code id="invite">/apps/spike/</code></p>
+    <p class="credit">Roblox <em>Volleyball Legends</em>에서 영감을 받은 오리지널 웹게임입니다.</p>
+  </div>
+</div>
+
+<div class="overlay result" id="result" hidden>
+  <div class="result-panel">
+    <div class="eyebrow">SET COMPLETE</div>
+    <h2 id="result-title">승리!</h2>
+    <div class="result-score" id="result-score">0 : 0</div>
+    <p id="result-sub"></p>
+    <div class="result-actions">
+      <button class="btn primary" id="rematch" type="button">재대결</button>
+      <button class="btn" id="leave" type="button">나가기</button>
+    </div>
+  </div>
+</div>
+
+<div id="touch-controls" hidden>
+  <div class="stick" id="stick"><i id="stick-knob"></i></div>
+  <div class="touch-actions">
+    <button id="btn-ability" class="touch-small" type="button">능력</button>
+    <button id="btn-dive" class="touch-small" type="button">다이브</button>
+    <button id="btn-set" class="touch-small" type="button">세트</button>
+    <button id="btn-jump" class="touch-small" type="button">점프</button>
+    <button id="btn-hit" type="button">타격</button>
+  </div>
+</div>
+
+<script type="module" src="main.js?v=4"></script>
+</body>
+</html>

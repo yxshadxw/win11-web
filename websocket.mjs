@@ -103,6 +103,9 @@ export function upgrade(req, socket, head, { protocol } = {}) {
     onmessage: () => {},
     onclose: () => {},
     send(data) { if (!closed && socket.writable) socket.write(encodeFrame(Buffer.from(data))); },
+    // JSON game traffic (SPIKE ARENA) must arrive as a text frame, or browsers hand the
+    // client a Blob instead of a string.
+    sendText(data) { if (!closed && socket.writable) socket.write(encodeFrame(Buffer.from(data), 1)); },
     close(code = 1000) {
       if (closed) return;
       const payload = Buffer.alloc(2);

@@ -11,6 +11,7 @@ import { handleBalloon, isInput } from './balloon-online.mjs';
 import { handleGostop, gostopTarget } from './gostop.mjs';
 import { handlePcImage } from './pc-images.mjs';
 import { handleLuckdefense } from './luckdefense-online.mjs';
+import { handleSpikeSocket } from './spike-online.mjs';
 import { serveCached } from './mirror.mjs';
 import { ClassicServer } from './classic/server.mjs';
 import { upgrade } from './websocket.mjs';
@@ -208,6 +209,8 @@ const server = createServer((req, res) => {
 // ClassiCube's web client opens wss://<host>:<port>/ with the "ClassiCube" subprotocol.
 server.on('upgrade', (req, socket, head) => {
   const { pathname } = new URL(req.url, 'http://local');
+  // SPIKE ARENA volleyball matches.
+  if (pathname === '/api/spike/ws') return handleSpikeSocket(req, socket, head, clientIp(req));
   const wantsClassic = String(req.headers['sec-websocket-protocol'] || '').includes('ClassiCube') || pathname === '/classic';
   if (!wantsClassic) return socket.end('HTTP/1.1 404 Not Found\r\n\r\n');
   const ws = upgrade(req, socket, head, { protocol: 'ClassiCube' });
