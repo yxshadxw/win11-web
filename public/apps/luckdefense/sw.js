@@ -3,7 +3,7 @@
    혼자 연습 모드는 네트워크 없이 캐시만으로 실행되게 합니다.
    포탑/스프라이트 등 파일을 추가하면 아래 PRECACHE 목록도 함께 갱신하고,
    같은 이름의 파일 내용을 바꿨다면 VERSION을 올려 캐시를 새로 받게 하세요. */
-const VERSION = "2026-12-02-1";
+const VERSION = "2026-12-02-2";
 const CACHE = "lucky-defense-" + VERSION;
 const SCOPE_PATH = new URL("./", self.location.href).pathname;
 const SHELL_URL = new URL("./index.html", self.location.href).href;
