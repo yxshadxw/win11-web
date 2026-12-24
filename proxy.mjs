@@ -26,7 +26,9 @@ const SESSION_TTL_MS = 2 * 60 * 60_000;
 const MAX_SESSIONS = 500;
 const MAX_COOKIES = 100;
 
-const SANDBOX_CSP = 'sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox';
+// A proxied page may load from and submit to this server only, so the visitor's network never
+// sees a connection to the site itself. No popups: a new window could leave the proxy.
+const SANDBOX_CSP = "sandbox allow-scripts allow-forms; default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob:; form-action 'self'";
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36';
 
 export class ProxyError extends Error {
@@ -293,13 +295,41 @@ function pageRuntime(P, B, S, cookies) {
   document.addEventListener('click', function (e) {
     var a = e.target && e.target.closest && e.target.closest('a[href]');
     if (!a) return;
-    if (a.target === '_top' || a.target === '_parent') a.target = '_self';
+    if (a.target) a.target = '_self';
     var href = a.getAttribute('href'), next = pxv(href);
     if (next !== href) a.setAttribute('href', href);
   }, true);
 
-  var open = window.open;
-  window.open = function (u, n, f) { return open.call(window, u ? pxv(u) : u, n, f); };
+  // New windows are blocked, so open in this one.
+  window.open = function (u) { if (u) location.href = pxv(String(u)); return null; };
+  // WebRTC connects around the policy above.
+  ['RTCPeerConnection', 'webkitRTCPeerConnection', 'WebTransport'].forEach(function (name) { try { delete window[name]; } catch (e) {} });
+  // Images and styles that scripts insert as HTML are blocked from loading directly; send them
+  // through the proxy instead.
+  function reroute(el) {
+    var attr = el.tagName === 'LINK' ? (el.rel === 'stylesheet' ? 'href' : null) : /^(IMG|SOURCE|VIDEO|AUDIO|IFRAME)$/.test(el.tagName) ? 'src' : null;
+    if (!attr) return;
+    var value = el.getAttribute(attr);
+    if (value && pxv(value) !== value) setAttribute.call(el, attr, pxv(value));
+    var set = el.getAttribute('srcset');
+    if (!set) return;
+    var next = set.trim().split(/,\s+|,(?=https?:|\/)/).map(function (part) {
+      var bits = part.trim().split(/\s+/);
+      bits[0] = pxv(bits[0]);
+      return bits.join(' ');
+    }).join(', ');
+    if (next !== set) setAttribute.call(el, 'srcset', next);
+  }
+  new MutationObserver(function (changes) {
+    changes.forEach(function (change) {
+      if (change.type === 'attributes') return reroute(change.target);
+      change.addedNodes.forEach(function (node) {
+        if (node.nodeType !== 1) return;
+        reroute(node);
+        node.querySelectorAll('img,source,video,audio,iframe,link').forEach(reroute);
+      });
+    });
+  }).observe(document, { subtree: true, childList: true, attributeFilter: ['src', 'srcset', 'href'] });
   // Scripts, styles and data that a page builds in JavaScript (GitHub's chunks, for one) are
   // addressed by URLs that never went through rewriteHtml. Route them through the proxy too.
   if (send) window.fetch = function (input, init) {
@@ -380,7 +410,7 @@ function rewriteTag(tag, pageUrl, base, sid) {
       }).join(', '));
     }
     if (key === 'style') return wrap(rewriteCss(value, base));
-    if (key === 'target' && /^_(top|parent)$/i.test(value)) return wrap('_self');
+    if (key === 'target') return wrap('_self');
     return m;
   });
 }
@@ -822,6 +852,7 @@ export async function handleProxy(req, res, clientIp) {
       'x-content-type-options': 'nosniff',
       'access-control-allow-origin': '*',
       'referrer-policy': 'no-referrer',
+      'x-dns-prefetch-control': 'off',
       'cache-control': upstream.headers['cache-control'] || 'no-cache',
       'x-proxied-url': encodeURI(url.href),
     };

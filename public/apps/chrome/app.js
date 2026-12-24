@@ -2,7 +2,7 @@
 // sandboxed iframe with an opaque origin; this site's own pages load directly.
 const SEARCH = 'https://html.duckduckgo.com/html/?q=';
 const NEWTAB = 'chrome://newtab';
-const SANDBOX = 'allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox';
+const SANDBOX = 'allow-scripts allow-forms';
 const SHORTCUTS = [
   { name: '위키백과', icon: '📚', url: 'https://ko.wikipedia.org/' },
   { name: 'DuckDuckGo', icon: '🦆', url: 'https://html.duckduckgo.com/html/' },
