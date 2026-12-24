@@ -1,7 +1,7 @@
 // Web proxy used by the in-site Chrome app.
 // Public deployment, so: only http(s), no private/loopback targets (checked at connect time
-// to stop DNS rebinding), per-IP rate limit, size/time limits, no cookies, and every proxied
-// page is sandboxed to an opaque origin so it can't touch the desktop's storage.
+// to stop DNS rebinding), per-IP rate limit, size/time limits, cookies held on the server, and
+// every proxied page is sandboxed to an opaque origin so it can't touch the desktop's storage.
 import http from 'node:http';
 import https from 'node:https';
 import dns from 'node:dns';
@@ -19,7 +19,7 @@ const RATE_WINDOW_MS = 60_000;
 // loads turn stylesheets into 429 HTML pages, which browsers then refuse to apply.
 const RATE_MAX = 240;
 export const RATE_MAX_ASSETS = 3000;
-const RATE_MAX_POST = 60;
+const RATE_MAX_POST = 240;
 const MAX_POST_BYTES = 1024 * 1024;
 // Cookie jars live in this server's memory, one per browsing session (see jarFor).
 const SESSION_TTL_MS = 2 * 60 * 60_000;
@@ -188,57 +188,223 @@ export function scriptType(upstreamType, fetchDest) {
 
 export function rewriteCss(css, base) {
   return css
-    .replace(/url\(\s*(['"]?)([^'")]+)\1\s*\)/gi, (m, q, u) => `url(${q}${proxify(u, base)}${q})`)
+    .replace(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^'")\s]+))\s*\)/gi, (m, d, s, bare) => {
+      const q = d !== undefined ? '"' : s !== undefined ? "'" : '';
+      return `url(${q}${proxify(d ?? s ?? bare, base)}${q})`;
+    })
     .replace(/@import\s+(['"])([^'"]+)\1/gi, (m, q, u) => `@import ${q}${proxify(u, base)}${q}`);
 }
 
-function injectedScript(pageUrl, sid) {
-  // Runs inside the sandboxed page: keeps navigation inside the proxy and reports the URL.
-  return `<script>(function(){var P=${JSON.stringify(PROXY_PATH)}+'?url=',B=${JSON.stringify(pageUrl)},S=${JSON.stringify(sid || '')};
-function px(u){try{var a=new URL(u,B);if(a.protocol!=='http:'&&a.protocol!=='https:')return null;return P+encodeURIComponent(a.href)+(S?'&s='+S:'');}catch(e){return null;}}
-try{parent.postMessage({type:'win11web-proxy-nav',url:B,title:document.title,sid:S},'*');}catch(e){}
-addEventListener('DOMContentLoaded',function(){try{parent.postMessage({type:'win11web-proxy-nav',url:B,title:document.title,sid:S},'*');}catch(e){}});
-document.addEventListener('submit',function(e){var f=e.target;if((f.method||'get').toLowerCase()!=='get')return;e.preventDefault();
-var a=new URL(f.getAttribute('data-orig-action')||B,B);new FormData(f).forEach(function(v,k){if(typeof v==='string')a.searchParams.append(k,v);});
-var t=px(a.href);if(t)location.href=t;},true);
-var o=window.open;window.open=function(u,n,f){var t=u?px(u):null;return o.call(window,t||u,n,f);};
-// Scripts, styles and data that a page builds in JavaScript (GitHub's chunks, for one) are
-// addressed by URLs that never went through rewriteHtml. Route them through the proxy too.
-function pxv(v){if(typeof v!=='string'||!v||v.indexOf(P)===0)return v;var t=px(v);return t||v;}
-var f=window.fetch;if(f)window.fetch=function(i,n){if(typeof i==='string'||(typeof URL!=='undefined'&&i instanceof URL))i=pxv(String(i));return f.call(this,i,n);};
-var xo=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(){var a=[].slice.call(arguments);a[1]=pxv(String(a[1]));return xo.apply(this,a);};
-[[HTMLScriptElement,'src'],[HTMLLinkElement,'href'],[HTMLImageElement,'src'],[HTMLIFrameElement,'src'],[HTMLSourceElement,'src'],[HTMLMediaElement,'src']].forEach(function(c){var d=Object.getOwnPropertyDescriptor(c[0].prototype,c[1]);if(!d||!d.set)return;Object.defineProperty(c[0].prototype,c[1],{configurable:true,enumerable:d.enumerable,get:d.get,set:function(v){d.set.call(this,pxv(String(v)));}});});
-var sa=Element.prototype.setAttribute;Element.prototype.setAttribute=function(n,v){if(/^(src|href)$/i.test(String(n)))v=pxv(String(v));return sa.call(this,n,v);};
-})();</script>`;
+// A sandboxed page gets a SecurityError from document.cookie, localStorage and friends, which
+// stops most sites' scripts at the first line that touches them. This runs inside the page and
+// stands in for them, and keeps navigation and requests inside the proxy.
+function pageRuntime(P, B, S, cookies) {
+  var here = location.origin;
+  function report() { try { parent.postMessage({ type: 'win11web-proxy-nav', url: B, title: document.title, sid: S }, '*'); } catch (e) {} }
+  function px(u) {
+    try {
+      var a = new URL(u, B);
+      // Root-relative addresses the page resolved against this server belong to the real site.
+      if (a.origin === here) { if (a.pathname === P) return a.href; a = new URL(a.pathname + a.search + a.hash, B); }
+      if (a.protocol !== 'http:' && a.protocol !== 'https:') return null;
+      var hash = a.hash; a.hash = '';
+      return P + '?url=' + encodeURIComponent(a.href) + (S ? '&s=' + S : '') + hash;
+    } catch (e) { return null; }
+  }
+  function pxv(v) {
+    var s = String(v);
+    if (!s || /^(#|javascript:|data:|blob:|mailto:|tel:|about:)/i.test(s) || s.indexOf(P + '?') === 0) return v;
+    return px(s) || v;
+  }
+  function define(obj, name, descriptor) {
+    descriptor.configurable = true;
+    try { Object.defineProperty(obj, name, descriptor); } catch (e) {}
+  }
+
+  var jar = new Map(cookies);
+  var send = window.fetch;
+  define(document, 'cookie', {
+    get: function () { return Array.from(jar, function (c) { return c[0] ? c[0] + '=' + c[1] : c[1]; }).join('; '); },
+    set: function (line) {
+      line = String(line);
+      var pair = line.split(';')[0], cut = pair.indexOf('='), name = pair.slice(0, Math.max(cut, 0)).trim();
+      var age = /;\s*max-age\s*=\s*(-?\d+)/i.exec(line), until = /;\s*expires\s*=\s*([^;]+)/i.exec(line);
+      if ((age && Number(age[1]) <= 0) || (!age && until && Date.parse(until[1]) <= Date.now())) jar.delete(name);
+      else jar.set(name, pair.slice(cut + 1).trim());
+      if (S && send) send.call(window, P + '?url=' + encodeURIComponent(B) + '&s=' + S + '&setcookie=1', { method: 'POST', body: line, keepalive: true, credentials: 'omit' }).catch(function () {});
+    },
+  });
+
+  function memoryStorage() {
+    var data = new Map();
+    var api = {
+      getItem: function (k) { return data.has(String(k)) ? data.get(String(k)) : null; },
+      setItem: function (k, v) { data.set(String(k), String(v)); },
+      removeItem: function (k) { data.delete(String(k)); },
+      clear: function () { data.clear(); },
+      key: function (i) { return Array.from(data.keys())[i] ?? null; },
+    };
+    return new Proxy(api, {
+      get: function (t, k) { return k === 'length' ? data.size : k in t ? t[k] : data.get(k); },
+      set: function (t, k, v) { data.set(String(k), String(v)); return true; },
+      has: function (t, k) { return k in t || data.has(k); },
+      deleteProperty: function (t, k) { data.delete(k); return true; },
+      ownKeys: function () { return Array.from(data.keys()); },
+      getOwnPropertyDescriptor: function (t, k) { return data.has(k) ? { value: data.get(k), writable: true, enumerable: true, configurable: true } : undefined; },
+    });
+  }
+  ['localStorage', 'sessionStorage'].forEach(function (name) {
+    try { if (window[name]) return; } catch (e) {}
+    var store = memoryStorage();
+    define(window, name, { get: function () { return store; } });
+  });
+  try { delete Navigator.prototype.serviceWorker; } catch (e) {}
+  try { delete window.caches; } catch (e) {}
+
+  // Single-page apps change the address with pushState, which an opaque origin refuses.
+  ['pushState', 'replaceState'].forEach(function (name) {
+    var original = history[name];
+    history[name] = function (state, title, url) {
+      if (url != null) {
+        try {
+          var next = new URL(url, B);
+          // Scripts often hand back location.pathname + search, which is this proxy's own address.
+          if (next.origin === here) next = new URL((next.pathname === P && next.searchParams.get('url')) || next.pathname + next.search + next.hash, B);
+          B = next.href;
+        } catch (e) {}
+      }
+      try { original.call(history, state, title); } catch (e) {}
+      report();
+    };
+  });
+
+  report();
+  addEventListener('DOMContentLoaded', report);
+  document.addEventListener('submit', function (e) {
+    var f = e.target;
+    if (e.defaultPrevented || (f.getAttribute('method') || 'get').toLowerCase() !== 'get') return;
+    e.preventDefault();
+    var a = new URL(f.getAttribute('data-orig-action') || f.getAttribute('action') || B, B);
+    a.search = new URLSearchParams(Array.from(new FormData(f)).filter(function (p) { return typeof p[1] === 'string'; }));
+    var t = px(a.href);
+    if (t) location.href = t;
+  });
+  // Links that scripts added after the page was rewritten.
+  document.addEventListener('click', function (e) {
+    var a = e.target && e.target.closest && e.target.closest('a[href]');
+    if (!a) return;
+    if (a.target === '_top' || a.target === '_parent') a.target = '_self';
+    var href = a.getAttribute('href'), next = pxv(href);
+    if (next !== href) a.setAttribute('href', href);
+  }, true);
+
+  var open = window.open;
+  window.open = function (u, n, f) { return open.call(window, u ? pxv(u) : u, n, f); };
+  // Scripts, styles and data that a page builds in JavaScript (GitHub's chunks, for one) are
+  // addressed by URLs that never went through rewriteHtml. Route them through the proxy too.
+  if (send) window.fetch = function (input, init) {
+    var options = Object.assign({}, init, { credentials: 'omit' });
+    if (typeof Request !== 'undefined' && input instanceof Request) {
+      var url = String(pxv(input.url));
+      var req = input;
+      var body = /^(GET|HEAD)$/.test(req.method) ? Promise.resolve(undefined) : req.clone().blob();
+      return body.then(function (b) {
+        return send.call(window, url, Object.assign({ method: req.method, headers: req.headers, body: b, signal: req.signal }, options));
+      });
+    }
+    return send.call(window, pxv(String(input)), options);
+  };
+  var xhr = XMLHttpRequest.prototype;
+  var xhrOpen = xhr.open;
+  xhr.open = function () { var a = [].slice.call(arguments); a[1] = pxv(String(a[1])); return xhrOpen.apply(this, a); };
+  // Credentialed requests are refused against Access-Control-Allow-Origin: *.
+  define(xhr, 'withCredentials', { get: function () { return false; }, set: function () {} });
+  var beacon = navigator.sendBeacon;
+  if (beacon) navigator.sendBeacon = function (u, d) { return beacon.call(navigator, pxv(String(u)), d); };
+  [[HTMLScriptElement, 'src'], [HTMLLinkElement, 'href'], [HTMLImageElement, 'src'], [HTMLIFrameElement, 'src'], [HTMLSourceElement, 'src'], [HTMLMediaElement, 'src']].forEach(function (c) {
+    var d = Object.getOwnPropertyDescriptor(c[0].prototype, c[1]);
+    if (d && d.set) define(c[0].prototype, c[1], { enumerable: d.enumerable, get: d.get, set: function (v) { d.set.call(this, pxv(String(v))); } });
+  });
+  var setAttribute = Element.prototype.setAttribute;
+  Element.prototype.setAttribute = function (n, v) {
+    var name = String(n).toLowerCase();
+    // Only attributes that load something; <a href> is handled on click, SVG <use> stays as is.
+    if ((name === 'src' && this instanceof HTMLElement) || (name === 'href' && this instanceof HTMLLinkElement)) v = pxv(String(v));
+    return setAttribute.call(this, n, v);
+  };
 }
 
-export function rewriteHtml(html, pageUrl, sid = null) {
-  let out = html
-    .replace(/<meta[^>]+http-equiv\s*=\s*["']?(content-security-policy|x-frame-options|refresh)["']?[^>]*>/gi, '')
-    .replace(/\s(integrity|nonce)\s*=\s*("[^"]*"|'[^']*')/gi, '')
-    .replace(/<base\s[^>]*>/gi, '');
+function injectedScript(pageUrl, sid, cookies) {
+  const args = [PROXY_PATH, pageUrl, sid || '', cookies].map((a) => JSON.stringify(a).replace(/</g, '\\u003c'));
+  return `<script>(${pageRuntime})(${args.join(',')});</script>`;
+}
 
-  // form actions keep their original target for the GET-form handler in the injected script
-  out = out.replace(/(<form\b[^>]*?\saction\s*=\s*)(["'])(.*?)\2/gi, (m, pre, q, v) => {
-    const orig = new URL(decodeAttr(v) || pageUrl, pageUrl).href;
-    return `${pre}${q}${encodeAttr(proxify(decodeAttr(v), pageUrl, sid))}${q} data-orig-action=${q}${encodeAttr(orig)}${q}`;
-  });
-  out = out.replace(/(\s(?:href|src|poster|data-src|background)\s*=\s*)(["'])(.*?)\2/gi,
-    (m, pre, q, v) => `${pre}${q}${encodeAttr(proxify(decodeAttr(v), pageUrl, sid))}${q}`);
-  out = out.replace(/(\s(?:srcset|data-srcset)\s*=\s*)(["'])(.*?)\2/gi, (m, pre, q, v) => {
-    const set = decodeAttr(v).split(',').map((part) => {
-      const [u, ...rest] = part.trim().split(/\s+/);
-      return [proxify(u, pageUrl, sid), ...rest].join(' ');
-    }).join(', ');
-    return `${pre}${q}${encodeAttr(set)}${q}`;
-  });
-  out = out.replace(/(<style\b[^>]*>)([\s\S]*?)(<\/style>)/gi, (m, a, css, b) => a + rewriteCss(css, pageUrl) + b);
-  out = out.replace(/(\sstyle\s*=\s*)(["'])(.*?)\2/gi,
-    (m, pre, q, v) => `${pre}${q}${encodeAttr(rewriteCss(decodeAttr(v), pageUrl))}${q}`);
+// Comments, whole <script>/<style> elements, or one tag. Text and script bodies are never
+// treated as markup, and a ">" inside a quoted attribute does not end the tag.
+const TAG = String.raw`(?:=\s*"[^"]*"|=\s*'[^']*'|=(?!\s*["'])|[^>=])*>`;
+const HTML_TOKEN = new RegExp(String.raw`<!--[\s\S]*?-->|(<(script|style)\b${TAG})([\s\S]*?)(<\/\2\s*>)|<[a-z]${TAG}`, 'gi');
+const ATTRIBUTE = /(\s+)([^\s=/>"']+)(?:(\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g;
+const URL_ATTRIBUTES = new Set(['href', 'src', 'poster', 'data-src', 'background', 'formaction']);
 
-  const script = injectedScript(pageUrl, sid);
+function rewriteTag(tag, pageUrl, base, sid) {
+  const name = /^<([^\s/>]+)/.exec(tag)[1].toLowerCase();
+  if (name === 'base') return '';
+  if (name === 'meta') {
+    if (/http-equiv\s*=\s*["']?(?:content-security-policy|x-frame-options)/i.test(tag)) return '';
+    if (/http-equiv\s*=\s*["']?refresh/i.test(tag)) {
+      return tag.replace(/(\bcontent\s*=\s*(["'])\s*[\d.]+\s*[;,]\s*url\s*=\s*['"]?)([^"'>]+)/i,
+        (m, pre, q, u) => pre + encodeAttr(proxify(decodeAttr(u), base, sid)));
+    }
+    return tag;
+  }
+  return tag.replace(ATTRIBUTE, (m, space, attr, eq, double, single, bare) => {
+    const key = attr.toLowerCase();
+    // integrity no longer matches rewritten files; crossorigin would make the sandbox's
+    // credentialed requests fail.
+    if (key === 'integrity' || key === 'nonce' || key === 'crossorigin') return '';
+    if (eq === undefined) return m;
+    const q = single !== undefined ? "'" : '"';
+    const raw = double ?? single ?? bare;
+    const value = decodeAttr(raw);
+    const wrap = (v) => `${space}${attr}=${q}${encodeAttr(v)}${q}`;
+    if (key === 'action' && name === 'form') {
+      let original = pageUrl;
+      try { original = new URL(value || pageUrl, value ? base : pageUrl).href; } catch { return m; }
+      return `${wrap(proxify(original, base, sid))} data-orig-action=${q}${encodeAttr(original)}${q}`;
+    }
+    if (URL_ATTRIBUTES.has(key)) return wrap(proxify(value, base, sid));
+    if (key === 'srcset' || key === 'data-srcset' || key === 'imagesrcset') {
+      return wrap(value.trim().split(/,\s+|,(?=https?:|\/)/).map((part) => {
+        const [u, ...rest] = part.trim().split(/\s+/);
+        return [proxify(u, base, sid), ...rest].join(' ');
+      }).join(', '));
+    }
+    if (key === 'style') return wrap(rewriteCss(value, base));
+    if (key === 'target' && /^_(top|parent)$/i.test(value)) return wrap('_self');
+    return m;
+  });
+}
+
+export function rewriteHtml(html, pageUrl, sid = null, cookies = []) {
+  // <base href> decides what the page's relative URLs mean.
+  let base = pageUrl;
+  const declared = /<base\b[^>]*?\shref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/i.exec(html);
+  if (declared) { try { base = new URL(decodeAttr(declared[1] ?? declared[2] ?? declared[3]), pageUrl).href; } catch { /* keep pageUrl */ } }
+
+  const out = html.replace(HTML_TOKEN, (token, open, element, body, close) => {
+    if (token.startsWith('<!--')) return token;
+    if (!element) return rewriteTag(token, pageUrl, base, sid);
+    let content = body;
+    if (element.toLowerCase() === 'style') content = rewriteCss(body, base);
+    else if (/\stype\s*=\s*["']?module\b/i.test(open)) content = rewriteModule(body, base);
+    return rewriteTag(open, pageUrl, base, sid) + content + close;
+  });
+
+  const script = injectedScript(pageUrl, sid, cookies);
   if (/<head\b[^>]*>/i.test(out)) return out.replace(/<head\b[^>]*>/i, (h) => h + script);
-  return script + out;
+  // Keep the doctype first, or the page renders in quirks mode.
+  const doctype = /^\s*<!doctype[^>]*>/i.exec(out)?.[0] ?? '';
+  return doctype + script + out.slice(doctype.length);
 }
 
 const hits = new Map();
@@ -377,7 +543,7 @@ export function parseSetCookie(line, url) {
   if (eq < 1) return null;
   const cookie = {
     name: parts[0].slice(0, eq).trim(), value: parts[0].slice(eq + 1).trim(),
-    domain: url.hostname, hostOnly: true, path: defaultPath(url.pathname), secure: false, expires: 0, remove: false,
+    domain: url.hostname, hostOnly: true, path: defaultPath(url.pathname), secure: false, httpOnly: false, expires: 0, remove: false,
   };
   let maxAge = null;
   for (const raw of parts.slice(1)) {
@@ -392,6 +558,7 @@ export function parseSetCookie(line, url) {
       cookie.hostOnly = false;
     } else if (key === 'path' && val.startsWith('/')) cookie.path = val;
     else if (key === 'secure') cookie.secure = true;
+    else if (key === 'httponly') cookie.httpOnly = true;
     else if (key === 'max-age') maxAge = Number(val);
     else if (key === 'expires' && maxAge === null) {
       const t = Date.parse(val);
@@ -415,10 +582,9 @@ export function storeCookies(sid, url, setCookies) {
   }
 }
 
-/** The Cookie header this session sends to `url`. */
-export function cookieHeader(sid, url, now = Date.now()) {
+function matchingCookies(sid, url, now) {
   const jar = jars.get(sid);
-  if (!jar) return '';
+  if (!jar) return [];
   jar.time = now;
   const matching = [];
   for (const [key, c] of jar.cookies) {
@@ -428,8 +594,20 @@ export function cookieHeader(sid, url, now = Date.now()) {
     if (c.secure && url.protocol !== 'https:') continue;
     matching.push(c);
   }
-  matching.sort((a, b) => b.path.length - a.path.length);
-  return matching.map((c) => `${c.name}=${c.value}`).join('; ');
+  return matching.sort((a, b) => b.path.length - a.path.length);
+}
+
+/** The Cookie header this session sends to `url`. */
+export function cookieHeader(sid, url, now = Date.now()) {
+  return matchingCookies(sid, url, now).map((c) => `${c.name}=${c.value}`).join('; ');
+}
+
+/** A Set-Cookie from page script: it can neither create nor replace an HttpOnly cookie. */
+export function storeScriptCookie(sid, url, line) {
+  const cookie = parseSetCookie(line, url);
+  if (!cookie || cookie.httpOnly) return;
+  if (jars.get(sid)?.cookies.get(`${cookie.domain}|${cookie.path}|${cookie.name}`)?.httpOnly) return;
+  storeCookies(sid, url, [line]);
 }
 
 function readBody(req) {
@@ -469,8 +647,10 @@ async function readLimited(stream) {
   return Buffer.concat(chunks);
 }
 
-function charsetOf(type) {
-  const m = /charset=([\w-]+)/i.exec(type);
+/** The header's charset, else (for HTML) the one the document declares, as old Korean sites do. */
+export function charsetOf(type, body) {
+  const m = /charset=["']?([\w-]+)/i.exec(type)
+    || (body && /<meta[^>]+charset\s*=\s*["']?([\w-]+)/i.exec(body.subarray(0, 4096).toString('latin1')));
   try { return new TextDecoder(m ? m[1] : 'utf-8'); } catch { return new TextDecoder('utf-8'); }
 }
 
@@ -534,14 +714,25 @@ export async function handleProxy(req, res, clientIp) {
     res.end(errorPage(status, message));
   };
   const method = req.method;
-  if (method !== 'GET' && method !== 'HEAD' && method !== 'POST') {
-    return sendError(405, '이 프록시는 페이지 열기와 폼 전송(GET, POST)만 지원합니다.');
+  // The sandboxed page has an opaque origin, so its JSON and custom-header requests preflight.
+  if (method === 'OPTIONS') {
+    res.writeHead(204, {
+      'access-control-allow-origin': '*',
+      'access-control-allow-methods': 'GET, HEAD, POST, PUT, PATCH, DELETE',
+      'access-control-allow-headers': req.headers['access-control-request-headers'] || '*',
+      'access-control-max-age': '600',
+    });
+    return res.end();
   }
+  if (!['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
+    return sendError(405, '지원하지 않는 요청 방식입니다.');
+  }
+  const sendsBody = method !== 'GET' && method !== 'HEAD';
   // A page load is a document request; everything else is a sub-resource of some page.
   const dest = String(req.headers['sec-fetch-dest'] || 'document');
   const isDocument = dest === 'document' || dest === 'iframe' || dest === 'frame';
-  const key = method === 'POST' ? `${clientIp}|post` : isDocument ? clientIp : `${clientIp}|assets`;
-  const max = method === 'POST' ? RATE_MAX_POST : isDocument ? RATE_MAX : RATE_MAX_ASSETS;
+  const key = sendsBody ? `${clientIp}|post` : isDocument ? clientIp : `${clientIp}|assets`;
+  const max = sendsBody ? RATE_MAX_POST : isDocument ? RATE_MAX : RATE_MAX_ASSETS;
   if (rateLimited(key, Date.now(), max)) {
     return sendError(429, '요청이 너무 많습니다. 잠시 후 다시 시도하세요.');
   }
@@ -567,7 +758,14 @@ export async function handleProxy(req, res, clientIp) {
     if (sid && url.hostname.toLowerCase() !== ownHost && /\.(?:m?js|css)(?:[?#]|$)/i.test(url.pathname)) {
       rememberAssetBase(sid, url);
     }
-    let payload = method === 'POST' ? await readBody(req) : undefined;
+    // document.cookie writes from the page (see pageRuntime).
+    if (params.has('setcookie')) {
+      const sessionId = validSession(params.get('s'));
+      if (method === 'POST' && sessionId) storeScriptCookie(sessionId, url, (await readBody(req)).toString().slice(0, 4096));
+      res.writeHead(204, { 'access-control-allow-origin': '*' });
+      return res.end();
+    }
+    let payload = sendsBody ? await readBody(req) : undefined;
     const cached = method === 'GET' && !sid ? cacheGet(url.href) : null;
     if (cached) {
       res.writeHead(cached.status, { ...cached.headers, 'x-proxy-cache': 'hit' });
@@ -585,7 +783,13 @@ export async function handleProxy(req, res, clientIp) {
       };
       const cookie = sid ? cookieHeader(sid, url) : '';
       if (cookie) headers.cookie = cookie;
-      if (sendMethod === 'POST') {
+      // The page's own API headers (X-Requested-With, CSRF tokens, Authorization...).
+      for (const [name, value] of Object.entries(req.headers)) {
+        if (name === 'authorization' || (name.startsWith('x-') && !/^x-(forwarded|real|render|request-start)/.test(name))) headers[name] = value;
+      }
+      if (isDocument) headers['upgrade-insecure-requests'] = '1';
+      else headers.referer = `${(sid && jars.get(sid)?.docOrigin) || url.origin}/`;
+      if (sendMethod !== 'GET' && sendMethod !== 'HEAD') {
         headers['content-type'] = req.headers['content-type'] || 'application/x-www-form-urlencoded';
         headers['content-length'] = String(payload.length);
         headers.origin = url.origin;
@@ -598,8 +802,10 @@ export async function handleProxy(req, res, clientIp) {
         upstream.resume();
         if (i >= MAX_REDIRECTS) throw new ProxyError(508, '리다이렉트가 너무 많습니다.');
         // As in browsers: after a POST, 301-303 continue with GET; 307/308 resend the body.
-        if (sendMethod === 'POST' && upstream.statusCode < 307) { sendMethod = 'GET'; payload = undefined; }
-        url = normalizeTarget(new URL(loc, url).href);
+        if (sendMethod !== 'GET' && sendMethod !== 'HEAD' && upstream.statusCode < 307) { sendMethod = 'GET'; payload = undefined; }
+        const next = normalizeTarget(new URL(loc, url).href);
+        if (next.host !== url.host) delete req.headers.authorization;
+        url = next;
         continue;
       }
       break;
@@ -626,12 +832,17 @@ export async function handleProxy(req, res, clientIp) {
 
     if (/text\/html|application\/xhtml/i.test(type) || /text\/css/i.test(type) || isScriptType(type)) {
       const body = await readLimited(decompress(upstream));
-      const text = charsetOf(type).decode(body);
+      const isHtml = /text\/html|application\/xhtml/i.test(type);
+      const text = charsetOf(type, isHtml ? body : undefined).decode(body);
       let rewritten;
       if (isScriptType(type)) rewritten = rewriteModule(text, url.href);
       else if (/css/i.test(type) && !/html/i.test(type)) rewritten = rewriteCss(text, url.href);
-      else rewritten = rewriteHtml(text, url.href, sid);
-      headers['content-type'] = type.replace(/charset=[\w-]+/i, 'charset=utf-8') || 'text/html; charset=utf-8';
+      else {
+        const visible = sid ? matchingCookies(sid, url, Date.now()).filter((c) => !c.httpOnly).map((c) => [c.name, c.value]) : [];
+        rewritten = rewriteHtml(text, url.href, sid, visible);
+      }
+      // The body is re-encoded as UTF-8, whatever it was before.
+      headers['content-type'] = `${type.split(';')[0]}; charset=utf-8`;
       res.writeHead(upstream.statusCode, headers);
       // Shared cache only for responses that do not depend on a visitor's cookies.
       if (method === 'GET' && !sid && /css/i.test(type) && !/html/i.test(type)) cachePut(cacheKey, upstream.statusCode, headers, Buffer.from(rewritten));

@@ -51,11 +51,11 @@ test('rewriteHtml routes links, assets and forms through the proxy', () => {
   const out = rewriteHtml(html, 'https://x.com/dir/page');
   const p = (u) => '/proxy?url=' + encodeURIComponent(u);
   assert.ok(out.includes(`href="${p('https://x.com/next')}"`));
-  assert.ok(out.includes(`src="${p('https://x.com/dir/i.png')}"`));
-  assert.ok(out.includes(`${p('https://x.com/dir/b.png')} 2x`));
+  assert.ok(out.includes(`src="${p('https://x.com/z/i.png')}"`));
+  assert.ok(out.includes(`${p('https://x.com/z/b.png')} 2x`));
   assert.ok(out.includes(`action="${p('https://x.com/search')}"`));
   assert.ok(out.includes('data-orig-action="https://x.com/search"'));
-  assert.ok(out.includes(`url(${p('https://x.com/dir/bg.png')})`));
+  assert.ok(out.includes(`url(${p('https://x.com/z/bg.png')})`));
   assert.ok(!/Content-Security-Policy/i.test(out));
   assert.ok(!/<base/i.test(out));
   assert.ok(!/integrity=/.test(out));
@@ -113,7 +113,7 @@ test('documents carry their session id into links and forms', () => {
   const html = rewriteHtml('<head></head><a href="/next">x</a><form action="/session"></form>', 'https://github.com/login', sid);
   assert.match(html, new RegExp(`href="/proxy\\?url=https%3A%2F%2Fgithub\\.com%2Fnext&amp;s=${sid}"`));
   assert.match(html, new RegExp(`action="/proxy\\?url=https%3A%2F%2Fgithub\\.com%2Fsession&amp;s=${sid}"`));
-  assert.match(html, new RegExp(`S="${sid}"`), 'the page script knows its session');
+  assert.match(html, new RegExp(`\\("/proxy","https://github\\.com/login","${sid}",`), 'the page script knows its session');
 });
 
 test('script requests get a JS type even when the site labels it otherwise', async () => {
@@ -171,4 +171,32 @@ test('recallTarget falls back to a shared global asset base when no session is k
   // sandboxed iframe without allow-same-origin cannot send a cookie to tell sessions apart.
   assert.equal(recallTarget(null, '/lost-chunk.js'), 'https://cdn.example.com/static/lost-chunk.js');
   assert.equal(recallTarget(undefined, '/lost.css', '?v=1'), 'https://cdn.example.com/static/lost.css?v=1');
+});
+
+test('rewriteHtml handles unquoted attributes and leaves script bodies alone', () => {
+  const html = '<!DOCTYPE html><link rel=stylesheet href=/a.css crossorigin><a title="a>b" href="/n" target=_top>x</a>'
+    + '<script>var t = \'<a href="/keep">\'; el.src = "/keep.js";</script>';
+  const out = rewriteHtml(html, 'https://x.com/');
+  const p = (u) => '/proxy?url=' + encodeURIComponent(u);
+  assert.ok(out.startsWith('<!DOCTYPE html><script>'));
+  assert.ok(out.includes(`href="${p('https://x.com/a.css')}"`));
+  assert.ok(out.includes(`href="${p('https://x.com/n')}" target="_self"`));
+  assert.ok(!/<link[^>]*crossorigin/.test(out));
+  assert.ok(out.includes('var t = \'<a href="/keep">\'; el.src = "/keep.js";'));
+});
+
+test('charsetOf falls back to the charset the document declares', async () => {
+  const { charsetOf } = await import('../proxy.mjs');
+  assert.equal(charsetOf('text/html', Buffer.from('<meta charset="euc-kr">')).encoding, 'euc-kr');
+  assert.equal(charsetOf('text/html; charset=utf-8', Buffer.from('<meta charset="euc-kr">')).encoding, 'utf-8');
+});
+
+test('page scripts cannot overwrite HttpOnly cookies', async () => {
+  const { storeCookies, storeScriptCookie, cookieHeader, newSessionId } = await import('../proxy.mjs');
+  const sid = newSessionId();
+  const url = new URL('https://x.com/');
+  storeCookies(sid, url, ['session=real; Path=/; HttpOnly']);
+  storeScriptCookie(sid, url, 'session=fake; Path=/');
+  storeScriptCookie(sid, url, 'consent=yes; Path=/');
+  assert.equal(cookieHeader(sid, url), 'session=real; consent=yes');
 });
