@@ -202,7 +202,7 @@ export function rewriteCss(css, base) {
 // stands in for them, and keeps navigation and requests inside the proxy.
 function pageRuntime(P, B, S, cookies) {
   var here = location.origin;
-  function report() { try { parent.postMessage({ type: 'win11web-proxy-nav', url: B, title: document.title, sid: S }, '*'); } catch (e) {} }
+  function report() { try { parent.postMessage({ type: 'win11web-proxy-nav', url: B, title: document.title, sid: S }, here); } catch (e) {} }
   function px(u) {
     try {
       var a = new URL(u, B);
@@ -497,6 +497,39 @@ function jarFor(sid) {
   return jar;
 }
 
+// Cookies are kept per tab *and* per site. A proxied page knows its own session id and can ask
+// the proxy for any address with it, so one shared jar would let it read another site's logins.
+const SHARED_SUFFIXES = /^(github\.io|gitlab\.io|onrender\.com|vercel\.app|netlify\.app|pages\.dev|workers\.dev|herokuapp\.com|web\.app|firebaseapp\.com|blogspot\.com|tistory\.com|cloudfront\.net|amazonaws\.com|azurewebsites\.net)$/;
+
+export function siteOf(hostname) {
+  if (net.isIP(hostname.replace(/^\[|\]$/g, ''))) return hostname;
+  const labels = hostname.toLowerCase().replace(/\.$/, '').split('.');
+  const two = labels.slice(-2).join('.');
+  // co.kr, or.kr, com.au and the like, and hosts that give each customer a subdomain.
+  const wide = SHARED_SUFFIXES.test(two) || /^(co|or|ne|ac|go|re|pe|com|net|org|edu|gov)\.[a-z]{2}$/.test(two);
+  return labels.slice(wide ? -3 : -2).join('.');
+}
+
+/** Whether `sid` holds cookies for this address's site. */
+export function sessionOwns(sid, url) {
+  return jars.get(sid)?.site === siteOf(url.hostname);
+}
+
+/** For a page load: the session this tab uses on `url`'s site. */
+export function sessionFor(sid, url) {
+  const site = siteOf(url.hostname);
+  const jar = jarFor(sid);
+  if (!jar.site) { jar.site = site; jar.tab = new Map([[site, sid]]); }
+  if (jar.site === site) return sid;
+  let other = jar.tab.get(site);
+  if (!other || !jars.has(other)) {
+    other = newSessionId();
+    Object.assign(jarFor(other), { site, tab: jar.tab });
+    jar.tab.set(site, other);
+  }
+  return other;
+}
+
 function defaultPath(pathname) {
   return pathname.slice(0, pathname.lastIndexOf('/') + 1) || '/';
 }
@@ -773,7 +806,11 @@ export async function handleProxy(req, res, clientIp) {
     // Documents always get a session (their links carry it); other requests only when they have one,
     // either from their own s= (wrapped by us) or, failing that, the visitor's win11wsid cookie
     // (set below) for requests a page issued in a way we could not rewrite at all.
-    const sid = validSession(params.get('s')) || sidFromCookieHeader(req.headers.cookie) || (isDocument ? newSessionId() : null);
+    let sid = validSession(params.get('s')) || sidFromCookieHeader(req.headers.cookie) || (isDocument ? newSessionId() : null);
+    // Only the browser can say a request is a page load; page scripts cannot forge this header,
+    // and the win11wsid cookie alone never unlocks a jar.
+    const isNavigation = /^(document|iframe|frame)$/.test(req.headers['sec-fetch-dest'] || '');
+    const fromQuery = Boolean(validSession(params.get('s'))) || !sidFromCookieHeader(req.headers.cookie);
     // A page that computes its own asset address at runtime (document.baseURI, location.origin)
     // sometimes lands the request back on our own host instead of the real one. Recover it from
     // what we remember of this session's real assets or page.
@@ -791,9 +828,20 @@ export async function handleProxy(req, res, clientIp) {
     // document.cookie writes from the page (see pageRuntime).
     if (params.has('setcookie')) {
       const sessionId = validSession(params.get('s'));
-      if (method === 'POST' && sessionId) storeScriptCookie(sessionId, url, (await readBody(req)).toString().slice(0, 4096));
+      if (method === 'POST' && sessionId && sessionOwns(sessionId, url)) storeScriptCookie(sessionId, url, (await readBody(req)).toString().slice(0, 4096));
       res.writeHead(204, { 'access-control-allow-origin': '*' });
       return res.end();
+    }
+    // A page's address shows its s=, so a page must never be served under another site's session:
+    // send the browser to this site's own session first (307 keeps a form's body).
+    const redirect = (status, target, session) => {
+      res.writeHead(status, { location: proxify(target.href, target, session), 'cache-control': 'no-store', 'access-control-allow-origin': '*' });
+      res.end();
+    };
+    if (sid && isNavigation) {
+      const own = sessionFor(sid, url);
+      if (own !== validSession(params.get('s')) && validSession(params.get('s'))) return redirect(307, url, own);
+      sid = own;
     }
     let payload = sendsBody ? await readBody(req) : undefined;
     const cached = method === 'GET' && !sid ? cacheGet(url.href) : null;
@@ -811,7 +859,8 @@ export async function handleProxy(req, res, clientIp) {
         'accept-language': req.headers['accept-language'] || 'ko-KR,ko;q=0.9,en;q=0.8',
         'accept-encoding': 'gzip, deflate, br',
       };
-      const cookie = sid ? cookieHeader(sid, url) : '';
+      const trusted = sid && fromQuery && sessionOwns(sid, url);
+      const cookie = trusted ? cookieHeader(sid, url) : '';
       if (cookie) headers.cookie = cookie;
       // The page's own API headers (X-Requested-With, CSRF tokens, Authorization...).
       for (const [name, value] of Object.entries(req.headers)) {
@@ -826,7 +875,7 @@ export async function handleProxy(req, res, clientIp) {
         headers.referer = `${url.origin}/`;
       }
       upstream = await request(url, sendMethod, headers, payload);
-      if (sid && upstream.headers['set-cookie']) storeCookies(sid, url, upstream.headers['set-cookie']);
+      if (trusted && upstream.headers['set-cookie']) storeCookies(sid, url, upstream.headers['set-cookie']);
       const loc = upstream.headers.location;
       if (upstream.statusCode >= 300 && upstream.statusCode < 400 && loc) {
         upstream.resume();
@@ -834,6 +883,8 @@ export async function handleProxy(req, res, clientIp) {
         // As in browsers: after a POST, 301-303 continue with GET; 307/308 resend the body.
         if (sendMethod !== 'GET' && sendMethod !== 'HEAD' && upstream.statusCode < 307) { sendMethod = 'GET'; payload = undefined; }
         const next = normalizeTarget(new URL(loc, url).href);
+        // Page loads hand redirects to the browser, so the address (and its s=) stays right.
+        if (isNavigation && sid) return redirect(upstream.statusCode >= 307 ? upstream.statusCode : 303, next, sessionFor(sid, next));
         if (next.host !== url.host) delete req.headers.authorization;
         url = next;
         continue;
@@ -869,7 +920,7 @@ export async function handleProxy(req, res, clientIp) {
       if (isScriptType(type)) rewritten = rewriteModule(text, url.href);
       else if (/css/i.test(type) && !/html/i.test(type)) rewritten = rewriteCss(text, url.href);
       else {
-        const visible = sid ? matchingCookies(sid, url, Date.now()).filter((c) => !c.httpOnly).map((c) => [c.name, c.value]) : [];
+        const visible = sid && fromQuery && sessionOwns(sid, url) ? matchingCookies(sid, url, Date.now()).filter((c) => !c.httpOnly).map((c) => [c.name, c.value]) : [];
         rewritten = rewriteHtml(text, url.href, sid, visible);
       }
       // The body is re-encoded as UTF-8, whatever it was before.

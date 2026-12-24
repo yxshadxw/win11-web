@@ -200,3 +200,20 @@ test('page scripts cannot overwrite HttpOnly cookies', async () => {
   storeScriptCookie(sid, url, 'consent=yes; Path=/');
   assert.equal(cookieHeader(sid, url), 'session=real; consent=yes');
 });
+
+test('a tab keeps a separate session for each site', async () => {
+  const { sessionFor, sessionOwns, siteOf, storeCookies, cookieHeader, newSessionId } = await import('../proxy.mjs');
+  assert.equal(siteOf('nid.naver.com'), 'naver.com');
+  assert.equal(siteOf('www.example.co.kr'), 'example.co.kr');
+  assert.notEqual(siteOf('a.github.io'), siteOf('b.github.io'));
+  const bank = new URL('https://bank.com/');
+  const evil = new URL('https://evil.net/');
+  const first = sessionFor(newSessionId(), bank);
+  storeCookies(first, bank, ['login=1; Path=/']);
+  const second = sessionFor(first, evil);
+  assert.notEqual(second, first);
+  assert.equal(sessionOwns(second, bank), false);
+  assert.equal(cookieHeader(second, bank), '');
+  assert.equal(sessionFor(second, bank), first, 'going back finds the login again');
+  assert.equal(sessionFor(first, new URL('https://www.bank.com/')), first);
+});
